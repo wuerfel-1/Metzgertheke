@@ -8,7 +8,7 @@ selben Format wie die bisherige Pi-Lösung. Laeuft kostenlos in GitHub Actions.
 Benoetigt:  GEMINI_API_KEY  (Secret)        optional: GEMINI_MODEL
 """
 import os, re, sys, json, time
-from datetime import datetime
+from datetime import datetime, timedelta
 try:
     from zoneinfo import ZoneInfo
     TZ = ZoneInfo("Europe/Berlin")
@@ -72,6 +72,15 @@ ORDER = ["Geißelmeier Treuchtlingen", "Geißelmeier Wettelsheim", "Wörlein Tre
          "Zum Schneck (Suffersheim)", "Völk Weißenburg", "Struller Weißenburg"]
 
 # ---------------------------------------------------------------- Helpers ----
+def current_week():
+    """Aktuelle Woche (Mo-Sa) als Text + ISO-KW, z.B. ('07.12.2026 bis 12.12.2026', 50)."""
+    today = (datetime.now(TZ) if TZ else datetime.now()).date()
+    mon = today - timedelta(days=today.weekday())
+    sat = mon + timedelta(days=5)
+    return "%s bis %s" % (mon.strftime("%d.%m.%Y"), sat.strftime("%d.%m.%Y")), mon.isocalendar()[1]
+
+WEEK_TXT, KW = current_week()
+
 def http_get(url, timeout=25):
     r = requests.get(url, headers=UA, timeout=timeout)
     r.raise_for_status()
@@ -196,6 +205,9 @@ def img_bytes(url):
         mime = "image/png" if url.lower().endswith(".png") else "image/jpeg"
     return r.content, mime
 
+STRULLER_IMG = (r"https?://metzgerei-struller\.de/wp-content/uploads/\d{4}/\d{2}/"
+                r"[^\"'\s]*%s[^\"'\s]*\.(?:png|jpe?g|webp)")
+
 # --------------------------------------------------------------- Prompts -----
 P_OFFER_TXT = ("Du bekommst den Textinhalt der Angebotsseite einer Metzgerei oder eines "
     "Gasthauses. Extrahiere NUR aktuelle Fleisch-, Wurst- und Lebensmittel-Wochenangebote "
@@ -221,13 +233,16 @@ P_LUNCH_TXT = ("Du bekommst den Textinhalt einer Metzgerei-/Gasthaus-Seite. Extr
     "Samstag) MIT Preis. Ausgabe pro Gericht exakt '• <Tag> · <Gericht>: <Preis>'. <Tag> "
     "als Mo, Di, Mi, Do, Fr oder Sa. Preis inklusive €-Zeichen. Hat ein Gericht keinen "
     "festen Preis (z.B. nach Gewicht), schreibe als Preis: nach Gewicht. Keine "
-    "Wochenangebote/Theken-Preise je 100g, keine Oeffnungszeiten, keine Navigation. Wenn "
-    "kein Mittagstisch mit Gerichten erkennbar ist, antworte exakt: keine . Seitentext: %s")
+    "Wochenangebote/Theken-Preise je 100g, keine Oeffnungszeiten, keine Navigation. "
+    "WICHTIG: Stehen auf der Seite mehrere Wochen (z.B. KW 50, KW 51, KW 52), nimm NUR die "
+    "aktuelle Woche vom " + WEEK_TXT + " (KW " + str(KW) + ") und ignoriere alle anderen Wochen. "
+    "Wenn kein Mittagstisch mit Gerichten erkennbar ist, antworte exakt: keine . Seitentext: %s")
 P_LUNCH_IMG = ("Lies aus diesem Wochen-Menueplan-Bild die Tagesgerichte (Montag bis Samstag) "
     "MIT Preis. Ausgabe pro Gericht exakt '• <Tag> · <Gericht>: <Preis>'. <Tag> als Mo, Di, "
     "Mi, Do, Fr oder Sa. Preis inklusive €-Zeichen. Mehrere Gerichte pro Tag = je eine "
     "Zeile. Ohne festen Preis schreibe als Preis: nach Gewicht. Keine Oeffnungszeiten, keine "
-    "Adresse, keine Slogans. Wenn nichts erkennbar: antworte exakt: keine")
+    "Adresse, keine Slogans. Zeigt das Bild mehrere Wochen, nimm NUR die aktuelle Woche vom "
+    + WEEK_TXT + " (KW " + str(KW) + "). Wenn nichts erkennbar: antworte exakt: keine")
 
 def safe(fn, label):
     try:
@@ -265,9 +280,12 @@ def build_offers():
 
     img_offer("Völk Weißenburg", "https://www.fleischwaren-voelk.de/images/angebot.jpg",
               P_OFFER_IMG_VOELK)
-    img_offer("Struller Weißenburg",
-              "https://metzgerei-struller.de/wp-content/uploads/2025/05/Osterempfehlungen-20.png",
-              P_OFFER_IMG_STRULLER)
+    # Struller wechselt die Dateinamen (Osterempfehlungen-20, Wochenhighlights-5, ...),
+    # daher das aktuelle Bild jedes Mal von der Angebotsseite holen.
+    img_offer("Struller Weißenburg", "https://metzgerei-struller.de/angebote/",
+              P_OFFER_IMG_STRULLER,
+              pattern=STRULLER_IMG % r"(?:Wochenhighlight|Angebot|Einkaufstipp|[Ee]mpfehlung)",
+              strip=True)
     img_offer("Wörlein Treuchtlingen",
               "https://metzgerei-woerlein.de/angebote/aktuelle-wochenangebote/",
               P_OFFER_IMG_WOERLEIN,
@@ -299,11 +317,12 @@ def build_lunch():
         if block is not None: add(shops, title, block, lunch=True)
         time.sleep(BASE_SLEEP)
 
-    img_lunch("Struller Weißenburg",
-              "https://metzgerei-struller.de/wp-content/uploads/2025/05/NEU-Speiseplan-23.png")
+    img_lunch("Struller Weißenburg", "https://metzgerei-struller.de/angebote/",
+              pattern=STRULLER_IMG % r"(?:Mittagstisch|Speiseplan|Mittag)", strip=True)
     img_lunch("Völk Weißenburg", "https://fleischwaren-voelk.de/images/menueplan1.jpg")
     img_lunch("Wörlein Treuchtlingen", "https://metzgerei-woerlein.de/angebote/menueplan/",
-              pattern=r"https://metzgerei-woerlein\.de/wp-content/uploads/20\d\d/\d\d/KW-[0-9x-]+\.jpg",
+              # "KW50.jpg" = Treuchtlingen, "KW-50.jpg" = Filiale Burgthann -> ohne Bindestrich
+              pattern=r"https://metzgerei-woerlein\.de/wp-content/uploads/20\d\d/\d\d/KW%d(?:-\d+x\d+)?\.jpg" % KW,
               strip=True)
     return order_shops(shops)
 
